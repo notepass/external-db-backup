@@ -17,6 +17,7 @@ import glob
 import gzip
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -63,29 +64,40 @@ def dump_postgres(path, host, port, user, password, db):
 
 def dump_mariadb(path, host, port, user, password, db):
     env = dict(os.environ, MYSQL_PWD=password)
-    with gzip.open(path, "wb") as out:
-        result = subprocess.run(
-            [
-                "mariadb-dump",
-                "-h", host,
-                "-P", port,
-                "-u", user,
-                "--single-transaction",
-                "--quick",
-                "--routines",
-                "--triggers",
-                "--events",
-                "--databases",
-                db,
-            ],
-            stdout=out,
-            stderr=subprocess.PIPE,
-            env=env,
-        )
-    if result.returncode != 0:
+    # Pipe the dump through a real gzip stream: passing a GzipFile as
+    # subprocess stdout would use the underlying file descriptor and write
+    # the SQL uncompressed, breaking the gzip verification below.
+    proc = subprocess.Popen(
+        [
+            "mariadb-dump",
+            "-h", host,
+            "-P", port,
+            "-u", user,
+            "--single-transaction",
+            "--quick",
+            "--routines",
+            "--triggers",
+            "--events",
+            "--databases",
+            db,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    try:
+        with gzip.open(path, "wb") as out:
+            shutil.copyfileobj(proc.stdout, out)
+    finally:
+        proc.stdout.close()
+    # mariadb-dump warnings are small, so draining stderr after the stdout
+    # copy cannot realistically deadlock on the pipe buffer.
+    stderr = proc.stderr.read()
+    proc.stderr.close()
+    if proc.wait() != 0:
         raise RuntimeError(
             "mariadb-dump failed: {0}".format(
-                result.stderr.decode(errors="replace").strip()
+                stderr.decode(errors="replace").strip()
             )
         )
     run(["gzip", "-t", path])
